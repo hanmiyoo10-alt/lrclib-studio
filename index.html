@@ -699,7 +699,10 @@
                     <input id="aiGeminiKey" type="password" autocomplete="off" placeholder="AIza..." style="background:var(--card);" />
                   </div>
                   <div class="field">
-                    <label for="aiGeminiModel">Gemini 모델</label>
+                    <div class="card-head" style="margin-bottom:0;">
+                      <label for="aiGeminiModel">Gemini 모델 (자동 동기화)</label>
+                      <button id="btnRefreshGeminiModels" type="button" class="btn btn-muted" style="padding:2px 8px;font-size:11px;" title="Google API에서 최신 모델 목록 다시 불러오기">동기화</button>
+                    </div>
                     <select id="aiGeminiModel" class="w-full" style="background:var(--card);">
                       <option value="gemini-helium" selected>Gemini Helium (추천 · 무료 지원)</option>
                       <option value="gemini-4-hydrogen">Gemini Hydrogen (무료 지원)</option>
@@ -707,9 +710,12 @@
                       <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (초고속 · 경량)</option>
                       <option value="gemini-4-neon">Gemini Neon (고정밀 · 유료 티어)</option>
                       <option value="gemini-4-carbon">Gemini Carbon (최고 추론 · 유료 티어)</option>
+                      <option value="__custom__">직접 모델 ID 입력...</option>
                     </select>
+                    <input id="aiGeminiCustomModel" type="text" autocomplete="off" placeholder="모델 ID 직접 입력 (예: gemini-helium)" class="hidden" style="background:var(--card);margin-top:4px;" />
                   </div>
                 </div>
+                <p id="geminiModelSyncStatus" class="hint">기본 목록 · API 키 입력 시 Google에서 신모델/종료 모델을 자동 동기화합니다.</p>
                 <label class="check-label"><input id="optRememberGeminiKey" type="checkbox" />이 브라우저(localStorage)에 키 저장 (Google API로만 직접 통신)</label>
               </div>
 
@@ -1594,6 +1600,7 @@
       sttRunning: false, sttInstance: null, sttLineStartSec: null,
       liveLockMs: null,
       aiBusy: false, activeAiWorker: null, activeAiAbort: null, whisperPipelines: {},
+      geminiModels: [], geminiModelsSyncedAt: 0, geminiModelsLoading: false, geminiLastSyncedKey: "",
       sdkCache: {},
       activePlayingIdx: -1,
       rafId: null,
@@ -1631,7 +1638,9 @@
       liveLockBadge: $("liveLockBadge"), liveLeadSelect: $("liveLeadSelect"), liveDictationInput: $("liveDictationInput"),
       aiEngineSelect: $("aiEngineSelect"), aiLanguageSelect: $("aiLanguageSelect"),
       aiWhisperBox: $("aiWhisperBox"), aiWhisperModel: $("aiWhisperModel"), aiWhisperMobileHint: $("aiWhisperMobileHint"),
-      aiGeminiBox: $("aiGeminiBox"), aiGeminiKey: $("aiGeminiKey"), aiGeminiModel: $("aiGeminiModel"), optRememberGeminiKey: $("optRememberGeminiKey"),
+      aiGeminiBox: $("aiGeminiBox"), aiGeminiKey: $("aiGeminiKey"), aiGeminiModel: $("aiGeminiModel"),
+      btnRefreshGeminiModels: $("btnRefreshGeminiModels"), aiGeminiCustomModel: $("aiGeminiCustomModel"), geminiModelSyncStatus: $("geminiModelSyncStatus"),
+      optRememberGeminiKey: $("optRememberGeminiKey"),
       btnCancelAi: $("btnCancelAi"), btnRunAiTranscribe: $("btnRunAiTranscribe"), aiProgressWrap: $("aiProgressWrap"),
       aiProgressText: $("aiProgressText"), aiProgressPct: $("aiProgressPct"), aiProgressBar: $("aiProgressBar"),
       vadSensitivity: $("vadSensitivity"), vadSensitivityVal: $("vadSensitivityVal"), vadStatusText: $("vadStatusText"),
@@ -2396,10 +2405,240 @@
       }
     }
 
+    const DEFAULT_GEMINI_MODELS = [
+      { id: "gemini-helium", label: "Gemini Helium (추천 · 무료 지원)", thinking: true },
+      { id: "gemini-4-hydrogen", label: "Gemini Hydrogen (무료 지원)", thinking: true },
+      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash (빠름 · 무료 지원)", thinking: true },
+      { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite (초고속 · 경량)", thinking: true },
+      { id: "gemini-4-neon", label: "Gemini Neon (고정밀 · 유료 티어)", thinking: true },
+      { id: "gemini-4-carbon", label: "Gemini Carbon (최고 추론 · 유료 티어)", thinking: true }
+    ];
+    const GEMINI_MODEL_CACHE_KEY = "lrclib_studio_gemini_models_v1";
+    const GEMINI_SELECTED_MODEL_KEY = "lrclib_studio_gemini_selected_model";
+    const GEMINI_CUSTOM_MODEL_KEY = "lrclib_studio_gemini_custom_model";
+    const GEMINI_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
+    function scoreGeminiModel(id) {
+      const lower = String(id || "").toLowerCase();
+      let score = 0;
+      const ver = lower.match(/^gemini-(\d+)(?:\.(\d+))?/);
+      if (ver) {
+        score = parseInt(ver[1], 10) * 100 + (ver[2] ? parseInt(ver[2], 10) * 10 : 0);
+      } else if (/^gemini-[a-z]+/.test(lower)) {
+        score = 450; // Element-named Gemini 4+ family (e.g., gemini-helium, future elements)
+      } else {
+        score = 100;
+      }
+      if (/\bhelium\b/.test(lower)) score += 40;
+      else if (/\bhydrogen\b/.test(lower)) score += 25;
+      else if (/flash-lite/.test(lower)) score += 10;
+      else if (/flash/.test(lower)) score += 15;
+      else if (/\bneon\b/.test(lower)) score += 5;
+      else if (/\bpro\b/.test(lower)) score += 4;
+      else if (/\bcarbon\b/.test(lower)) score += 2;
+
+      if (/-preview\b/.test(lower)) score -= 12;
+      if (/-exp\b/.test(lower)) score -= 18;
+      if (/-latest\b/.test(lower)) score -= 3;
+      if (/(?:-\d{3}|-\d{2}-\d{2,4}|-\d{4})$/.test(lower)) score -= 20;
+      return score;
+    }
+
+    function filterAndRankGeminiModels(rawModels) {
+      if (!Array.isArray(rawModels)) return [];
+      const excludeSpecial = /(?:^|-)(?:embedding|embed|tts|image|imagen|veo|lyria|live|native-audio|transcribe|computer-use|robotics|deep-research|decisions|omni|aqa|vision|cyber)(?:-|$)/i;
+      const retiredId = /^gemini-(?:1\.0|1\.5|2\.0|2\.5-pro|2\.5-flash(?!-lite)|3\.5-flash$|3\.7-flash$|4-argon$|pro$)/i;
+      const retiredDesc = /\b(deprecated|discontinued|shut\s*down|no longer available|retired)\b/i;
+
+      const seen = new Set();
+      const filtered = [];
+      for (const m of rawModels) {
+        const id = String(m?.name || "").replace(/^models\//, "").trim();
+        if (!id || seen.has(id) || !/^gemini-/i.test(id)) continue;
+        const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+        if (!methods.includes("generateContent")) continue;
+        if (excludeSpecial.test(id) || retiredId.test(id)) continue;
+        if (m?.description && retiredDesc.test(String(m.description))) continue;
+        seen.add(id);
+        const dn = String(m?.displayName || "").trim();
+        const baseLabel = dn && !dn.toLowerCase().includes(id.toLowerCase()) ? `${dn} (${id})` : (dn || id);
+        filtered.push({
+          id,
+          label: baseLabel,
+          thinking: m?.thinking !== false,
+          _score: scoreGeminiModel(id)
+        });
+      }
+
+      filtered.sort((a, b) => (b._score - a._score) || a.id.localeCompare(b.id));
+      return filtered.map((m, idx) => ({
+        id: m.id,
+        label: idx === 0 && !/추천/.test(m.label) ? `${m.label} · 추천` : m.label,
+        thinking: m.thinking
+      }));
+    }
+
+    function populateGeminiModelSelect(models, preferredId) {
+      const list = Array.isArray(models) && models.length > 0 ? models : DEFAULT_GEMINI_MODELS;
+      state.geminiModels = list;
+      const select = els.aiGeminiModel;
+      const prevVal = preferredId !== undefined ? preferredId : select.value;
+
+      select.innerHTML = "";
+      for (const m of list) {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.label || m.id;
+        select.appendChild(opt);
+      }
+      const customOpt = document.createElement("option");
+      customOpt.value = "__custom__";
+      customOpt.textContent = "직접 모델 ID 입력...";
+      select.appendChild(customOpt);
+
+      let switchedFrom = null;
+      let switchedTo = null;
+      if (prevVal === "__custom__") {
+        select.value = "__custom__";
+      } else if (prevVal && list.some((m) => m.id === prevVal)) {
+        select.value = prevVal;
+      } else {
+        select.value = list[0].id;
+        if (prevVal && prevVal !== list[0].id) {
+          switchedFrom = prevVal;
+          switchedTo = list[0].id;
+        }
+      }
+      els.aiGeminiCustomModel.classList.toggle("hidden", select.value !== "__custom__");
+      try { localStorage.setItem(GEMINI_SELECTED_MODEL_KEY, select.value); } catch {}
+      return { switchedFrom, switchedTo };
+    }
+
+    function getActiveGeminiModelInfo() {
+      if (els.aiGeminiModel.value === "__custom__") {
+        const customId = els.aiGeminiCustomModel.value.trim().replace(/^models\//, "");
+        return { id: customId, isCustom: true, thinking: true };
+      }
+      const id = els.aiGeminiModel.value || state.geminiModels[0]?.id || "gemini-helium";
+      const found = state.geminiModels.find((m) => m.id === id);
+      return { id, isCustom: false, thinking: found ? found.thinking !== false : true };
+    }
+
+    function formatSyncClock(ts) {
+      if (!ts) return "";
+      const d = new Date(ts);
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return `${hh}:${mm}`;
+    }
+
+    async function refreshGeminiModels({ silent = false, force = false } = {}) {
+      const apiKey = els.aiGeminiKey.value.trim();
+      if (!apiKey) {
+        if (!silent) showToast("먼저 Gemini API Key를 입력해 주세요.");
+        return state.geminiModels;
+      }
+      if (state.geminiModelsLoading) return state.geminiModels;
+      if (!force && state.geminiModelsSyncedAt && state.geminiLastSyncedKey === apiKey && (Date.now() - state.geminiModelsSyncedAt) < GEMINI_CACHE_TTL_MS) {
+        return state.geminiModels;
+      }
+
+      state.geminiModelsLoading = true;
+      els.btnRefreshGeminiModels.disabled = true;
+      els.geminiModelSyncStatus.textContent = "Google API에서 최신 모델 목록 동기화 중...";
+
+      try {
+        const allRaw = [];
+        let pageToken = "";
+        for (let page = 0; page < 5; page++) {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
+          const res = await fetch(url, { headers: { "x-goog-api-key": apiKey } });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+          if (Array.isArray(data.models)) allRaw.push(...data.models);
+          if (!data.nextPageToken) break;
+          pageToken = data.nextPageToken;
+        }
+
+        const ranked = filterAndRankGeminiModels(allRaw);
+        if (ranked.length === 0) throw new Error("사용 가능한 Gemini 텍스트/오디오 모델을 찾지 못했습니다.");
+
+        const now = Date.now();
+        state.geminiModelsSyncedAt = now;
+        state.geminiLastSyncedKey = apiKey;
+        const { switchedFrom, switchedTo } = populateGeminiModelSelect(ranked);
+        try {
+          localStorage.setItem(GEMINI_MODEL_CACHE_KEY, JSON.stringify({ fetchedAt: now, models: ranked }));
+        } catch {}
+
+        if (switchedFrom && switchedTo) {
+          els.geminiModelSyncStatus.textContent = `종료된 모델(${switchedFrom}) 제거 → ${switchedTo} 자동 선택 (${ranked.length}개 · ${formatSyncClock(now)})`;
+          if (!silent) showToast(`종료된 모델이 감지되어 ${switchedTo}로 자동 전환했습니다.`);
+        } else {
+          els.geminiModelSyncStatus.textContent = `자동 동기화됨 · 사용 가능 ${ranked.length}개 (${formatSyncClock(now)})`;
+          if (!silent) showToast(`최신 Gemini 모델 ${ranked.length}개를 동기화했습니다.`);
+        }
+        return ranked;
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        els.geminiModelSyncStatus.textContent = `기본 목록 사용 중 (자동 동기화 실패: ${msg.slice(0, 60)})`;
+        if (!silent) showToast(`모델 목록 동기화 실패: ${msg}`);
+        return state.geminiModels;
+      } finally {
+        state.geminiModelsLoading = false;
+        els.btnRefreshGeminiModels.disabled = false;
+      }
+    }
+
+    function maybeAutoSyncGeminiModels(keyChanged = false) {
+      const apiKey = els.aiGeminiKey.value.trim();
+      if (!apiKey) return;
+      const stale = !state.geminiModelsSyncedAt || (Date.now() - state.geminiModelsSyncedAt) >= GEMINI_CACHE_TTL_MS;
+      if (stale || (keyChanged && apiKey !== state.geminiLastSyncedKey)) {
+        refreshGeminiModels({ silent: true, force: keyChanged && apiKey !== state.geminiLastSyncedKey });
+      }
+    }
+
+    function initGeminiModels() {
+      let cachedModels = null;
+      let cachedAt = 0;
+      let savedSelected;
+      let savedCustom = "";
+      try {
+        const rawCache = localStorage.getItem(GEMINI_MODEL_CACHE_KEY);
+        if (rawCache) {
+          const parsed = JSON.parse(rawCache);
+          if (Array.isArray(parsed?.models) && parsed.models.length > 0) {
+            cachedModels = parsed.models;
+            cachedAt = Number(parsed.fetchedAt) || 0;
+          }
+        }
+        savedSelected = localStorage.getItem(GEMINI_SELECTED_MODEL_KEY) || undefined;
+        savedCustom = localStorage.getItem(GEMINI_CUSTOM_MODEL_KEY) || "";
+      } catch {}
+
+      if (savedCustom) els.aiGeminiCustomModel.value = savedCustom;
+      populateGeminiModelSelect(cachedModels || DEFAULT_GEMINI_MODELS, savedSelected);
+
+      if (cachedModels && cachedAt) {
+        state.geminiModelsSyncedAt = cachedAt;
+        state.geminiLastSyncedKey = els.aiGeminiKey.value.trim();
+        els.geminiModelSyncStatus.textContent = `자동 동기화 캐시 · ${cachedModels.length}개 (${formatSyncClock(cachedAt)})`;
+      } else {
+        els.geminiModelSyncStatus.textContent = "기본 목록 · API 키 입력 시 Google에서 신모델/종료 모델을 자동 동기화합니다.";
+      }
+
+      if (els.aiGeminiKey.value.trim() && (!cachedAt || (Date.now() - cachedAt) >= GEMINI_CACHE_TTL_MS)) {
+        setTimeout(() => maybeAutoSyncGeminiModels(false), 600);
+      }
+    }
+
     async function runGeminiAiTranscribe() {
       if (!state.localFile) return showToast("먼저 로컬 음원 또는 영상 파일을 선택해 주세요.");
       const apiKey = els.aiGeminiKey.value.trim();
       if (!apiKey) return showToast("Gemini API Key를 입력해 주세요.");
+      const initialModel = getActiveGeminiModelInfo();
+      if (!initialModel.id) return showToast("직접 입력할 Gemini 모델 ID를 입력해 주세요.");
 
       setAiBusy(true);
       const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -2426,8 +2665,6 @@
         }
         if (!state.aiBusy) return;
 
-        const model = els.aiGeminiModel.value || "gemini-helium";
-        setAiProgress(true, `${model} 모델이 노래를 듣고 가사·싱크를 작성 중...`, 55);
         const base64Audio = uint8ToBase64(payloadBytes);
         const langOpt = els.aiLanguageSelect.value;
         const langRule = langOpt === "auto"
@@ -2442,18 +2679,50 @@
           "Do NOT include markdown code fences, explanations, metadata tags, or translator notes."
         ].join("\n");
 
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-          method: "POST",
-          signal: controller?.signal,
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: JSON.stringify({
-            contents: [{ role: "user", parts: [{ inline_data: { mime_type: mimeType, data: base64Audio } }, { text: prompt }] }],
-            generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } }
-          })
-        });
+        const callGeminiOnce = async (modelId, useThinking) => {
+          const reqBody = {
+            contents: [{ role: "user", parts: [{ inline_data: { mime_type: mimeType, data: base64Audio } }, { text: prompt }] }]
+          };
+          if (useThinking) reqBody.generationConfig = { thinkingConfig: { thinkingLevel: "MEDIUM" } };
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`, {
+            method: "POST",
+            signal: controller?.signal,
+            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+            body: JSON.stringify(reqBody)
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            const msg = data?.error?.message || `HTTP ${res.status}`;
+            if (res.status === 400 && useThinking && /thinking|generationConfig|Unknown name/i.test(msg)) {
+              return callGeminiOnce(modelId, false);
+            }
+            const err = new Error(msg);
+            err.status = res.status;
+            throw err;
+          }
+          return data;
+        };
 
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+        let usedModelId = initialModel.id;
+        setAiProgress(true, `${usedModelId} 모델이 노래를 듣고 가사·싱크를 작성 중...`, 55);
+        let data;
+        try {
+          data = await callGeminiOnce(usedModelId, initialModel.thinking);
+        } catch (err) {
+          const errMsg = String(err?.message || "");
+          const isModelGone = err?.status === 404 || /not found|deprecated|no longer available|not supported|retired|does not exist|is not available/i.test(errMsg);
+          if (!isModelGone || !state.aiBusy || err?.name === "AbortError") throw err;
+
+          setAiProgress(true, `${usedModelId} 모델 미지원 감지 → 최신 모델 목록 동기화 중...`, 60);
+          const fresh = await refreshGeminiModels({ silent: true, force: true });
+          const replacement = (fresh || []).find((m) => m.id !== usedModelId);
+          if (!replacement) throw err;
+
+          usedModelId = replacement.id;
+          populateGeminiModelSelect(fresh, usedModelId);
+          setAiProgress(true, `최신 모델(${usedModelId})로 자동 전환해 다시 추출 중...`, 68);
+          data = await callGeminiOnce(usedModelId, replacement.thinking !== false);
+        }
 
         const rawOut = (data?.candidates?.[0]?.content?.parts || [])
           .filter((p) => !p.thought && typeof p.text === "string")
@@ -2474,8 +2743,8 @@
         setOutputTab(parsed.isPlainOnly ? "plain" : "lrclibup", true);
         renderAll();
         if (state.decodedAudio) rebuildWaveformCache();
-        setAiProgress(true, `Gemini 추출 완료! 총 ${state.entries.length}줄 생성`, 100);
-        showToast(`Gemini AI로 ${state.entries.length}줄 LRC를 생성했습니다.`);
+        setAiProgress(true, `${usedModelId} 추출 완료! 총 ${state.entries.length}줄 생성`, 100);
+        showToast(`${usedModelId} 모델로 ${state.entries.length}줄 LRC를 생성했습니다.`);
       } catch (err) {
         if (err?.name === "AbortError" || !state.aiBusy) return;
         const rawMsg = String(err?.message || err || "");
@@ -3379,6 +3648,7 @@
       const isGemini = els.aiEngineSelect.value === "gemini";
       els.aiWhisperBox.classList.toggle("hidden", isGemini);
       els.aiGeminiBox.classList.toggle("hidden", !isGemini);
+      if (isGemini) maybeAutoSyncGeminiModels();
     });
     try {
       const savedKey = localStorage.getItem("lrclib_studio_gemini_key");
@@ -3393,8 +3663,25 @@
         }
       } catch {}
     }
+    function syncGeminiCustomInputVisibility() {
+      const isCustom = els.aiGeminiModel.value === "__custom__";
+      els.aiGeminiCustomModel.classList.toggle("hidden", !isCustom);
+      try {
+        if (isCustom) {
+          localStorage.setItem(GEMINI_SELECTED_MODEL_KEY, "__custom__");
+          const cv = els.aiGeminiCustomModel.value.trim();
+          if (cv) localStorage.setItem(GEMINI_CUSTOM_MODEL_KEY, cv);
+        } else if (els.aiGeminiModel.value) {
+          localStorage.setItem(GEMINI_SELECTED_MODEL_KEY, els.aiGeminiModel.value);
+        }
+      } catch {}
+    }
     els.optRememberGeminiKey.addEventListener("change", syncGeminiKeyStorage);
-    els.aiGeminiKey.addEventListener("change", syncGeminiKeyStorage);
+    els.aiGeminiKey.addEventListener("change", () => { syncGeminiKeyStorage(); maybeAutoSyncGeminiModels(true); });
+    els.aiGeminiModel.addEventListener("change", syncGeminiCustomInputVisibility);
+    els.aiGeminiCustomModel.addEventListener("change", syncGeminiCustomInputVisibility);
+    els.btnRefreshGeminiModels.addEventListener("click", () => refreshGeminiModels({ silent: false, force: true }));
+    initGeminiModels();
     $("btnAiPickFile").addEventListener("click", () => els.audioFileInput.click());
     els.btnCancelAi.addEventListener("click", cancelAiTranscription);
     els.btnRunAiTranscribe.addEventListener("click", () => {
