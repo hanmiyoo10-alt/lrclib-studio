@@ -701,8 +701,12 @@
                   <div class="field">
                     <label for="aiGeminiModel">Gemini 모델</label>
                     <select id="aiGeminiModel" class="w-full" style="background:var(--card);">
-                      <option value="gemini-2.5-flash" selected>gemini-2.5-flash (빠름·권장)</option>
-                      <option value="gemini-2.5-pro">gemini-2.5-pro (고정밀)</option>
+                      <option value="gemini-helium" selected>Gemini Helium (추천 · 무료 지원)</option>
+                      <option value="gemini-4-hydrogen">Gemini Hydrogen (무료 지원)</option>
+                      <option value="gemini-3.8-flash">Gemini 3.8 Flash (빠름 · 무료 지원)</option>
+                      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (초고속 · 경량)</option>
+                      <option value="gemini-4-neon">Gemini Neon (고정밀 · 유료 티어)</option>
+                      <option value="gemini-4-carbon">Gemini Carbon (최고 추론 · 유료 티어)</option>
                     </select>
                   </div>
                 </div>
@@ -2422,7 +2426,8 @@
         }
         if (!state.aiBusy) return;
 
-        setAiProgress(true, "Gemini AI가 노래를 듣고 가사·싱크를 작성 중...", 55);
+        const model = els.aiGeminiModel.value || "gemini-helium";
+        setAiProgress(true, `${model} 모델이 노래를 듣고 가사·싱크를 작성 중...`, 55);
         const base64Audio = uint8ToBase64(payloadBytes);
         const langOpt = els.aiLanguageSelect.value;
         const langRule = langOpt === "auto"
@@ -2437,21 +2442,23 @@
           "Do NOT include markdown code fences, explanations, metadata tags, or translator notes."
         ].join("\n");
 
-        const model = els.aiGeminiModel.value || "gemini-2.5-flash";
         const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
           method: "POST",
           signal: controller?.signal,
           headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
           body: JSON.stringify({
-            contents: [{ parts: [{ inline_data: { mime_type: mimeType, data: base64Audio } }, { text: prompt }] }],
-            generationConfig: { temperature: 0.1 }
+            contents: [{ role: "user", parts: [{ inline_data: { mime_type: mimeType, data: base64Audio } }, { text: prompt }] }],
+            generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } }
           })
         });
 
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
 
-        const rawOut = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("\n");
+        const rawOut = (data?.candidates?.[0]?.content?.parts || [])
+          .filter((p) => !p.thought && typeof p.text === "string")
+          .map((p) => p.text)
+          .join("\n");
         const cleaned = cleanAiLrcResponse(rawOut);
         if (!cleaned) throw new Error("AI 응답에서 가사를 찾지 못했습니다.");
 
